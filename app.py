@@ -1128,7 +1128,7 @@ def ler_busca_ativa(df):
             elif nc.startswith("RELATE"):
                 if pd.notna(v) and str(v).strip():
                     for p in secao:
-                        p["Relato da escola"] = " ".join(str(v).split())
+                        p["Relato da escola"] = "\n".join(" ".join(x.split()) for x in str(v).splitlines() if x.strip())
             elif nc.startswith("ANEXE"):
                 if pd.notna(v) and str(v).strip():
                     for p in secao:
@@ -1204,6 +1204,55 @@ def tabelas_marcacao():
     return ba, ej
 
 
+def relatos_por_estudante(ba):
+    """O formulário tem um único campo de relato por escola. Separa o que se refere a cada estudante:
+    - frases que citam o estudante pelo nome (nome completo, os 2 ou 3 primeiros nomes, ou primeiro + último)
+      vão só para ele, com as frases seguintes que não citam ninguém (continuação do mesmo assunto);
+    - frases que não citam ninguém e vêm antes de qualquer nome são o relato geral da escola, que vai só
+      para os estudantes marcados como "Outra situação" que não foram citados pelo nome;
+    - transferido, evadido etc. sem citação pelo nome ficam sem relato."""
+    out = {}
+    if ba is None or not len(ba):
+        return out
+    ba = ba.fillna("")
+    for (esc, rel), g in ba.groupby(["Escola", "Relato da escola"], sort=False):
+        rel = str(rel).strip()
+        if not rel:
+            continue
+        nomes = {}
+        for r in g.to_dict("records"):
+            k = key_mat(r.get("Matrícula", "")) or ("NOME:" + norm_txt(r["Nome"]) + "|" + key_escola(r["Escola"]))
+            nomes[k] = (norm_txt(r["Nome"]).split(), r["Situação busca ativa"])
+        # variantes do nome que identificam o estudante sem ambiguidade dentro da escola
+        cont = {}
+        for k, (p, _) in nomes.items():
+            for v in {" ".join(p), " ".join(p[:3]), " ".join(p[:2]), " ".join([p[0], p[-1]]) if len(p) > 1 else ""}:
+                if len(v.split()) >= 2:
+                    cont.setdefault(v, set()).add(k)
+        variantes = {v: ks.pop() for v, ks in cont.items() if len(ks) == 1}
+        frases = [f.strip() for f in re.split(r"(?<=[.;!?])\s+|\n+|\s+-{2,}\s+(?=[A-ZÁÉÍÓÚÂÊÔÃÕÇ]{3,}\s)", rel) if f.strip()]
+        geral, por_aluno, atuais = [], {}, []
+        for f in frases:
+            nf = " " + norm_txt(f) + " "
+            citados = [k for v, k in sorted(variantes.items(), key=lambda x: -len(x[0])) if " " + v + " " in nf]
+            citados = list(dict.fromkeys(citados))
+            if citados:
+                atuais = citados
+                for k in citados:
+                    por_aluno.setdefault(k, []).append(f)
+            elif atuais:
+                for k in atuais:
+                    por_aluno[k].append(f)
+            else:
+                geral.append(f)
+        for k, (_, sit) in nomes.items():
+            if k in por_aluno:
+                out[k] = " ".join(por_aluno[k])
+            elif geral and "OUTRA" in norm_txt(sit):
+                out[k] = "Relato geral da escola: " + " ".join(geral)
+    return out
+
+
 def marcar_busca_e_eja(est, comp_out):
     """Acrescenta as colunas de busca ativa e de pendência EJA (estudante e componente)."""
     ba, ej = tabelas_marcacao()
@@ -1215,7 +1264,8 @@ def marcar_busca_e_eja(est, comp_out):
     if len(ba):
         for r in ba.to_dict("records"):
             k = key_mat(r.get("Matrícula", "")) or ("NOME:" + norm_txt(r["Nome"]) + "|" + key_escola(r["Escola"]))
-            sit_ba[k], rel_ba[k] = r["Situação busca ativa"], r.get("Relato da escola", "")
+            sit_ba[k] = r["Situação busca ativa"]
+        rel_ba = relatos_por_estudante(ba)
     k_nome = "NOME:" + est["Nome"].map(norm_txt) + "|" + est["Escola"].map(key_escola)
     est["Busca ativa"] = [sit_ba.get(a) or sit_ba.get(b) or "" for a, b in zip(mk_est, k_nome)]
     est["Relato busca ativa"] = [rel_ba.get(a) or rel_ba.get(b) or "" for a, b in zip(mk_est, k_nome)]
@@ -1347,7 +1397,7 @@ def montar_tabelas(comp, data_ref_iso=None, turmas=None, comp_painel=None):
     comp_out = comp_out.sort_values(["Escola", "Nome", "Plataforma", "Componente"])[cols_comp].reset_index(drop=True)
     # busca ativa (formulário das escolas) e base EJA (só deve RAPP quem tem pendência no ensino regular)
     est, comp_out = marcar_busca_e_eja(est, comp_out)
-    est = est[cols_est[:9] + ["Busca ativa", "Pendência EJA"] + cols_est[9:] + ["Relato busca ativa"]]
+    est = est[cols_est[:9] + ["Busca ativa", "Relato busca ativa", "Pendência EJA"] + cols_est[9:]]
     comp_out = comp_out[cols_comp[:8] + ["Faz RAPP?"] + cols_comp[8:] + ["Pendência EJA (série do componente)"]]
     return est, comp_out
 
@@ -2559,7 +2609,7 @@ elif aba == ABA_ESCOLA:
     st.info(f"Exibindo {len(est_xf)} de {len(est_x)} estudantes.")
     ta, tb = st.tabs(["👤 Por estudante", "📚 Por componente (nota e situação)"])
     ta.dataframe(estilo_linhas(est_xf[["Matrícula", "Nome", "Série", "Turno", "EJA", "Novato", "Busca ativa",
-                                       "Pendência EJA", "Situação do aluno",
+                                       "Relato busca ativa", "Pendência EJA", "Situação do aluno",
                                        "Situação Plurall", "Situação Avalia", "Notas por componente", "Pendências"]]),
                  hide_index=True, use_container_width=True)
     tb.dataframe(estilo_linhas(comp_xf[["Matrícula", "Nome", "Série", "EJA", "Novato", "Faz RAPP?", "Plataforma", "Componente",
