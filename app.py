@@ -1525,6 +1525,85 @@ def excel_rapp(abas):
     return buf.getvalue()
 
 
+def pdf_escola(escola, comp, tutor="", base_em="", filtro_txt=""):
+    """PDF (A4 deitado) com a situação de cada estudante por componente, para o tutor enviar à escola."""
+    import io
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.units import mm
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+    from xml.sax.saxutils import escape
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=10 * mm, rightMargin=10 * mm,
+                            topMargin=10 * mm, bottomMargin=12 * mm,
+                            title=f"RAPP - {escola}", author="1ª DIREC - RAPP 2026")
+    azul = colors.HexColor("#1F4E79")
+    st_tit = ParagraphStyle("t", fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=azul)
+    st_sub = ParagraphStyle("s", fontName="Helvetica", fontSize=9, leading=12, textColor=colors.HexColor("#374151"))
+    st_cel = ParagraphStyle("c", fontName="Helvetica", fontSize=8, leading=9.5)
+    st_cab = ParagraphStyle("h", fontName="Helvetica-Bold", fontSize=8, leading=9.5, textColor=colors.white)
+    cor_sit = {AP: "#047857", NAP: "#BE123C", NAV: "#B45309"}
+
+    d = comp.copy()
+    ordem_sit = {NAP: 0, NAV: 1, AP: 2}
+    d = d.sort_values(["Série", "Nome", "Plataforma", "Componente"])
+    vc = d["Situação"].value_counts()
+    elems = [Paragraph("RAPP 2026 · Situação dos estudantes por componente", st_tit),
+             Paragraph(f"<b>{escola}</b>", st_sub)]
+    linha = []
+    if tutor:
+        linha.append(f"Professor(a) tutor(a): {escape(tutor)}")
+    if base_em:
+        linha.append(f"Dados do painel atualizados em {base_em}")
+    linha.append(f"Gerado em {agora():%d/%m/%Y %H:%M}")
+    elems.append(Paragraph(" · ".join(linha), st_sub))
+    elems.append(Paragraph(
+        f"{d['Matrícula'].nunique()} estudantes · {len(d)} componentes: "
+        f"<font color='{cor_sit[AP]}'><b>{int(vc.get(AP, 0))} aprovados</b></font> · "
+        f"<font color='{cor_sit[NAP]}'><b>{int(vc.get(NAP, 0))} não aprovados</b></font> · "
+        f"<font color='{cor_sit[NAV]}'><b>{int(vc.get(NAV, 0))} não avaliados</b></font>"
+        + (f" · Filtro: {escape(filtro_txt)}" if filtro_txt else ""), st_sub))
+    elems.append(Spacer(1, 4 * mm))
+
+    cab = ["Matrícula", "Nome", "Série", "Turno", "Plataforma", "Componente", "Nota", "Situação"]
+    dados = [[Paragraph(c, st_cab) for c in cab]]
+    for r in d.to_dict("records"):
+        sit = r.get("Situação", "")
+        dados.append([
+            Paragraph(escape(str(r.get("Matrícula", ""))), st_cel),
+            Paragraph(escape(str(r.get("Nome", ""))), st_cel),
+            Paragraph(escape(str(r.get("Série", ""))), st_cel),
+            Paragraph(escape(str(r.get("Turno", "")).title()), st_cel),
+            Paragraph(escape(str(r.get("Plataforma", ""))), st_cel),
+            Paragraph(escape(str(r.get("Componente", ""))), st_cel),
+            Paragraph(escape(str(r.get("Nota", ""))), st_cel),
+            Paragraph(f"<font color='{cor_sit.get(sit, '#111827')}'><b>{escape(str(sit))}</b></font>", st_cel),
+        ])
+    larg = [26, 70, 32, 22, 20, 56, 22, 29]
+    t = Table(dados, colWidths=[w * mm for w in larg], repeatRows=1)
+    estilo = [("BACKGROUND", (0, 0), (-1, 0), azul),
+              ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+              ("LINEBELOW", (0, 0), (-1, -1), 0.25, colors.HexColor("#D1D5DB")),
+              ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5)]
+    for i in range(1, len(dados)):
+        if i % 2 == 0:
+            estilo.append(("BACKGROUND", (0, i), (-1, i), colors.HexColor("#F3F6FA")))
+    t.setStyle(TableStyle(estilo))
+    elems.append(t)
+
+    def rodape(canvas, doc_):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 7.5)
+        canvas.setFillColor(colors.HexColor("#6B7280"))
+        canvas.drawString(10 * mm, 6 * mm, f"RAPP 2026 · 1ª DIREC · {escola}")
+        canvas.drawRightString(landscape(A4)[0] - 10 * mm, 6 * mm, f"Página {doc_.page}")
+        canvas.restoreState()
+    doc.build(elems, onFirstPage=rodape, onLaterPages=rodape)
+    return buf.getvalue()
+
+
 def montar_planilha_completa(result_limpo, df_avalia, data_ref, comp_painel=None):
     """Base oficial do 1º ciclo (planilha tratada + master) + Redash do dia já limpo + Avalia mais recente.
     Traz TODOS os estudantes, inclusive os não avaliados que não aparecem no Redash do dia.
@@ -2622,9 +2701,37 @@ elif aba == ABA_ESCOLA:
         "Estudantes": est_xf,
         "Componentes": comp_xf,
     })
-    st.download_button("⬇️ Baixar planilha da escola (Excel)", xlsx_x, type="primary",
-                       file_name=f"RAPP_{key_escola(escola_x)[:40].replace(' ', '_')}_{agora():%d.%m}.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    cd1, cd2 = st.columns(2)
+    cd1.download_button("⬇️ Baixar planilha da escola (Excel)", xlsx_x, type="primary",
+                        file_name=f"RAPP_{key_escola(escola_x)[:40].replace(' ', '_')}_{agora():%d.%m}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    # ---------- PDF para o tutor enviar à escola ----------
+    with cd2.container(border=True):
+        st.markdown("**📄 PDF para enviar à escola**")
+        st.caption("Uma linha por estudante e componente: matrícula, nome, série, turno, plataforma, componente, "
+                   "nota e situação. Respeita os filtros acima.")
+        sits_pdf = st.multiselect("Situações no PDF", ORDEM_SIT, default=ORDEM_SIT, key="pdf_sits")
+        comp_pdf = comp_xf[comp_xf["Situação"].isin(sits_pdf)]
+        if comp_pdf.empty:
+            st.info("Nenhum componente com essas situações.")
+        else:
+            filtros = []
+            if set(sits_x) != set(ORDEM_SIT):
+                filtros.append("estudantes " + ", ".join(s.lower() for s in sits_x))
+            if set(sits_pdf) != set(ORDEM_SIT):
+                filtros.append("componentes " + ", ".join(s.lower() for s in sits_pdf))
+            filtros += [m.lower() for m in marcas_x]
+            if busca_x:
+                filtros.append(f"busca '{busca_x}'")
+            tutor_x = est_x["Professor tutor"].mode().iat[0] if len(est_x) else ""
+            try:
+                pdf_x = pdf_escola(escola_x, comp_pdf, tutor=tutor_x, base_em=ult_x, filtro_txt="; ".join(filtros))
+                st.download_button(f"⬇️ Baixar PDF ({comp_pdf['Matrícula'].nunique()} estudantes, {len(comp_pdf)} componentes)",
+                                   pdf_x, mime="application/pdf",
+                                   file_name=f"RAPP_{key_escola(escola_x)[:40].replace(' ', '_')}_{agora():%d.%m}.pdf")
+            except Exception as ex:
+                st.error(f"Não foi possível gerar o PDF: {ex}")
 
 # ==========================================
 # ABA 7: RELATÓRIO EXECUTIVO / WHATSAPP
