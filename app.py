@@ -113,7 +113,7 @@ COLS_VISITAS = ["ID", "Data_Visita", "Data_Registro", "Escola", "Turno", "Articu
 COLS_FREQ = ["ID_Visita", "Data_Visita", "Escola", "Matrícula", "Nome", "Plataforma",
              "Situação", "Frequencia", "Data_Registro"]
 COLS_HIST = ["Import_ID", "Data_Referencia", "Data_Registro", "Fonte", "Escola", "Professor_tutor",
-             "Assessor", "Total", "Aprovados", "Nao_Aprovados", "Nao_Avaliados"]
+             "Assessor", "Total", "Aprovados", "Nao_Aprovados", "Nao_Avaliados", "Recorte"]
 COLS_LOG = ["Import_ID", "Data_Referencia", "Matrícula", "Nome", "Escola", "Plataforma",
             "Situacao_anterior", "Situacao_nova"]
 COLS_IMPORT = ["Import_ID", "Data_Importacao", "Data_Referencia", "Fonte", "Arquivos",
@@ -400,6 +400,14 @@ def acrescentar_linhas(nome, colunas, linhas):
         caminho = _csv_local(nome)
         novo = pd.DataFrame(linhas, columns=colunas)
         existe = os.path.exists(caminho)
+        if existe:
+            cab = list(pd.read_csv(caminho, nrows=0).columns)
+            if [c for c in colunas if c not in cab]:  # arquivo antigo sem as colunas novas: regrava com elas
+                antigo = pd.read_csv(caminho, dtype=str, keep_default_na=False)
+                pd.concat([antigo, novo.astype(str)], ignore_index=True).to_csv(caminho, index=False)
+                ler_tabela.clear()
+                return
+            novo = novo.reindex(columns=cab)
         novo.to_csv(caminho, mode="a", header=not existe, index=False)
     ler_tabela.clear()
 
@@ -865,20 +873,40 @@ def comparar_situacoes(cons_antes, cons_depois):
     return m[m["Antes"] != m["Depois"]].reset_index(drop=True)
 
 
+def mascara_novos(alunos):
+    """True para os estudantes novos: incluídos pelas importações do 2º ciclo e que não estavam no 1º ciclo
+    (nem na planilha tratada, nem na master, nem no Redash do 1º ciclo). Mesma regra da coluna 'Novato'."""
+    if alunos.empty:
+        return pd.Series(False, index=alunos.index)
+    try:
+        _, mks_1c, nomes_1c = referencias_1o_ciclo()
+    except Exception:
+        mks_1c, nomes_1c = set(), set()
+    incluido = alunos["Origem"].astype(str).str.startswith("Incluído")
+    ja_1c = alunos["Matrícula"].map(key_mat).isin(mks_1c) | alunos["Nome"].map(norm_txt).isin(nomes_1c)
+    return incluido & ~ja_1c
+
+
+RECORTE_TODOS, RECORTE_BASE = "Todos", "Base 1º ciclo"
+
+
 def calcular_snapshot(cons, import_id, data_ref_iso, fonte):
+    """Um marco por escola, gravado duas vezes: com todos os estudantes e só com a base do 1º ciclo."""
     uni = consolidar_alunos(cons)
     registro = agora().strftime("%Y-%m-%d %H:%M:%S")
     linhas = []
-    for esc, g in uni.groupby("Escola"):
-        vc = g["Situação do aluno"].value_counts()
-        linhas.append({
-            "Import_ID": import_id, "Data_Referencia": data_ref_iso, "Data_Registro": registro,
-            "Fonte": fonte, "Escola": esc,
-            "Professor_tutor": g["Professor tutor"].mode().iat[0] if len(g) else "",
-            "Assessor": g["Assessor(a)"].mode().iat[0] if len(g) else "",
-            "Total": len(g), "Aprovados": int(vc.get(AP, 0)),
-            "Nao_Aprovados": int(vc.get(NAP, 0)), "Nao_Avaliados": int(vc.get(NAV, 0)),
-        })
+    for recorte, alunos in ((RECORTE_TODOS, uni), (RECORTE_BASE, uni[~mascara_novos(uni)])):
+        for esc, g in alunos.groupby("Escola"):
+            vc = g["Situação do aluno"].value_counts()
+            linhas.append({
+                "Import_ID": import_id, "Data_Referencia": data_ref_iso, "Data_Registro": registro,
+                "Fonte": fonte, "Escola": esc,
+                "Professor_tutor": g["Professor tutor"].mode().iat[0] if len(g) else "",
+                "Assessor": g["Assessor(a)"].mode().iat[0] if len(g) else "",
+                "Total": len(g), "Aprovados": int(vc.get(AP, 0)),
+                "Nao_Aprovados": int(vc.get(NAP, 0)), "Nao_Avaliados": int(vc.get(NAV, 0)),
+                "Recorte": recorte,
+            })
     return linhas
 
 
@@ -1837,6 +1865,11 @@ def filtrar(df, col_plat="Plataforma"):
 cons_f = filtrar(df_cons)
 comp_f = filtrar(df_comp)
 alunos_f = consolidar_alunos(cons_f)                 # estudantes únicos (filtrados)
+
+
+novo_f = mascara_novos(alunos_f)
+alunos_base_f = alunos_f[~novo_f]                    # só quem já estava no 1º ciclo
+alunos_novos_f = alunos_f[novo_f]
 escolas_f = set(cons_f["Escola"].unique())
 
 
@@ -1845,11 +1878,19 @@ def contar(alunos):
     return len(alunos), int(vc.get(AP, 0)), int(vc.get(NAP, 0)), int(vc.get(NAV, 0))
 
 
-def evolucao_filtrada():
-    """Série temporal (último marco de cada data) somando as escolas do filtro atual."""
+def evolucao_filtrada(recorte=RECORTE_TODOS):
+    """Série temporal (último marco de cada data) somando as escolas do filtro atual.
+    recorte: 'Todos' (com os estudantes novos) ou 'Base 1º ciclo' (sem os novos). Marcos antigos, gravados antes
+    desta separação, valem como 'Todos'; o marco inicial (base tratada) vale para os dois, pois não tinha novos."""
     if df_hist.empty:
         return pd.DataFrame()
     h = df_hist.copy()
+    rec = h["Recorte"].fillna("").astype(str).replace("", RECORTE_TODOS) if "Recorte" in h else pd.Series(RECORTE_TODOS, index=h.index)
+    if recorte == RECORTE_BASE:
+        inicial = h["Fonte"].astype(str).str.startswith("Marco inicial") & (rec == RECORTE_TODOS)
+        h = h[(rec == RECORTE_BASE) | inicial]
+    else:
+        h = h[rec == RECORTE_TODOS]
     if filtro_assessor != "Todos(as)":
         h = h[h["Assessor"] == filtro_assessor]
     if filtro_tutor != "Todos(as)":
@@ -1923,36 +1964,68 @@ if aba == "Visão Geral":
                    f"({ult['Fonte']}, importada em {ult['Data_Importacao']})")
     st.markdown("---")
 
-    total, ap, nap, nav = contar(alunos_f)
     ev = evolucao_filtrada()
-    deltas = [None] * 4
-    if len(ev) >= 1 and filtro_plataforma.startswith("Todas"):
-        ini = ev.iloc[0]
-        deltas = [None, ap - ini["Aprovados"], nap - ini["Nao_Aprovados"], nav - ini["Nao_Avaliados"]]
-        st.caption(f"Variações calculadas em relação ao primeiro marco ({ini['Data']:%d/%m/%Y}).")
+    ini = ev.iloc[0] if (len(ev) >= 1 and filtro_plataforma.startswith("Todas")) else None
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total de Estudantes", f"{total:,}".replace(",", "."))
-    c2.metric("Aprovados / Liberados", f"{ap:,}".replace(",", "."),
-              delta=None if deltas[1] is None else int(deltas[1]))
-    c3.metric("Não Aprovados", f"{nap:,}".replace(",", "."),
-              delta=None if deltas[2] is None else int(deltas[2]), delta_color="inverse")
-    c4.metric("Não Avaliados", f"{nav:,}".replace(",", "."),
-              delta=None if deltas[3] is None else int(deltas[3]), delta_color="inverse")
-    st.caption("Liberado = estudante sem nenhuma pendência em nenhuma plataforma. "
+    def cartoes(alunos, rotulo_total="Total de Estudantes"):
+        t_, a_, n_, v_ = contar(alunos)
+        d_ = [None] * 4 if ini is None else [None, a_ - ini["Aprovados"], n_ - ini["Nao_Aprovados"], v_ - ini["Nao_Avaliados"]]
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric(rotulo_total, f"{t_:,}".replace(",", "."))
+        k2.metric("Aprovados / Liberados", f"{a_:,}".replace(",", "."), delta=None if d_[1] is None else int(d_[1]))
+        k3.metric("Não Aprovados", f"{n_:,}".replace(",", "."),
+                  delta=None if d_[2] is None else int(d_[2]), delta_color="inverse")
+        k4.metric("Não Avaliados", f"{v_:,}".replace(",", "."),
+                  delta=None if d_[3] is None else int(d_[3]), delta_color="inverse")
+        return t_, a_, n_, v_
+
+    def rosca(alunos, chave):
+        df_s = alunos["Situação do aluno"].value_counts().reindex(ORDEM_SIT, fill_value=0).reset_index()
+        df_s.columns = ["Situação", "Quantidade"]
+        if df_s["Quantidade"].sum() == 0:
+            st.info("Nenhum estudante neste recorte.")
+            return
+        fig_ = px.pie(df_s, names="Situação", values="Quantidade", hole=0.5,
+                      color="Situação", color_discrete_map=CORES_SIT)
+        fig_.update_layout(margin=dict(t=20, b=20, l=20, r=20))
+        st.plotly_chart(fig_, use_container_width=True, key=chave)
+
+    if ini is not None:
+        st.caption(f"Variações calculadas em relação ao primeiro marco ({ini['Data']:%d/%m/%Y}).")
+    total, ap, nap, nav = cartoes(alunos_base_f)
+    n_novos_txt = f"{len(alunos_novos_f):,}".replace(",", ".")
+    st.caption(f"Estudantes da base do 1º ciclo, **sem os {n_novos_txt} estudantes novos** que entraram "
+               "pelo 2º ciclo (veja abaixo a situação com eles). "
+               + "Liberado = estudante sem nenhuma pendência em nenhuma plataforma. "
                "Estudantes presentes no Plurall e no Avalia são contados uma única vez.")
+
+    with st.expander(f"➕ Situação com os estudantes novos ({len(alunos_novos_f):,} novos)".replace(",", ".")):
+        if ini is not None:
+            st.caption(f"Variações calculadas em relação ao primeiro marco ({ini['Data']:%d/%m/%Y}).")
+        cartoes(alunos_f)
+        st.caption("Todos os estudantes da base atual: os do 1º ciclo e os novos. "
+                   "Liberado = estudante sem nenhuma pendência em nenhuma plataforma.")
+        cn1, cn2 = st.columns(2)
+        with cn1:
+            st.subheader("Status por Situação (com os novos)")
+            rosca(alunos_f, "rosca_todos")
+        with cn2:
+            st.subheader(f"Só os Estudantes Novos ({len(alunos_novos_f):,})".replace(",", "."))
+            rosca(alunos_novos_f, "rosca_novos")
 
     with st.expander("🔎 Conferência dos números (por plataforma)"):
         linhas_conf = []
-        for nome_plat, filtro_p in [("Só Plurall (todos os alunos com prova no Plurall)", "Plurall"),
-                                    ("Só Avalia (todos os alunos com prova no Avalia)", "Avalia")]:
+        for nome_plat, filtro_p in [("Só Plurall (todos os alunos com prova no Plurall, com os novos)", "Plurall"),
+                                    ("Só Avalia (todos os alunos com prova no Avalia, com os novos)", "Avalia")]:
             sub = cons_f[cons_f["Plataforma"] == filtro_p]
             vc = sub["Situação do aluno"].value_counts()
             linhas_conf.append([nome_plat, len(sub), int(vc.get(AP, 0)), int(vc.get(NAP, 0)), int(vc.get(NAV, 0))])
         linhas_conf.append(["Soma das linhas das duas plataformas (aluno nas 2 conta 2x)", len(cons_f),
                             int((cons_f["Situação do aluno"] == AP).sum()), int((cons_f["Situação do aluno"] == NAP).sum()),
                             int((cons_f["Situação do aluno"] == NAV).sum())])
-        linhas_conf.append(["Estudantes únicos (números dos cartões acima)", total, ap, nap, nav])
+        linhas_conf.append(["Estudantes únicos, com os novos", *contar(alunos_f)])
+        linhas_conf.append(["  estudantes novos", *contar(alunos_novos_f)])
+        linhas_conf.append(["Estudantes únicos sem os novos (números dos cartões acima)", total, ap, nap, nav])
         st.dataframe(pd.DataFrame(linhas_conf, columns=["Recorte", "Total", AP, NAP, NAV]),
                      hide_index=True, use_container_width=True)
         dupla = cons_f[cons_f["Matrícula"].duplicated(keep=False)]
@@ -1962,13 +2035,8 @@ if aba == "Visão Geral":
 
     col_g1, col_g2 = st.columns(2)
     with col_g1:
-        st.subheader("Status por Situação (Estudantes Únicos)")
-        df_status = alunos_f["Situação do aluno"].value_counts().reindex(ORDEM_SIT, fill_value=0).reset_index()
-        df_status.columns = ["Situação", "Quantidade"]
-        fig = px.pie(df_status, names="Situação", values="Quantidade", hole=0.5,
-                     color="Situação", color_discrete_map=CORES_SIT)
-        fig.update_layout(margin=dict(t=20, b=20, l=20, r=20))
-        st.plotly_chart(fig, use_container_width=True)
+        st.subheader("Status por Situação (Estudantes Únicos, sem os novos)")
+        rosca(alunos_base_f, "rosca_base")
 
     with col_g2:
         st.subheader("Fluxo das Visitas de Campo")
@@ -1991,42 +2059,65 @@ if aba == "Visão Geral":
             st.plotly_chart(fig, use_container_width=True)
 
     st.markdown("---")
-    st.subheader("📈 Evolução da Situação dos Estudantes por Data")
+
+    def grafico_evolucao(ev_, chave):
+        ev_long = ev_.melt(id_vars=["Data"], value_vars=["Aprovados", "Nao_Aprovados", "Nao_Avaliados"],
+                           var_name="Situação", value_name="Estudantes")
+        ev_long["Situação"] = ev_long["Situação"].map({"Aprovados": AP, "Nao_Aprovados": NAP, "Nao_Avaliados": NAV})
+        fig_ = px.line(ev_long, x="Data", y="Estudantes", color="Situação", markers=True, text="Estudantes",
+                       color_discrete_map=CORES_SIT, line_dash="Situação", symbol="Situação",
+                       line_dash_map={AP: "solid", NAP: "dash", NAV: "dot"},
+                       symbol_map={AP: "circle", NAP: "square", NAV: "diamond"})
+        fig_.update_traces(textposition="top center", marker=dict(size=9), line=dict(width=3))
+        v_ = visitas_filtradas()
+        for d in sorted(v_["_data"].dropna().dt.normalize().unique()) if len(v_) else []:
+            fig_.add_vline(x=pd.Timestamp(d).timestamp() * 1000, line_dash="dot", line_color="#94a3b8")
+        fig_.update_layout(margin=dict(t=20, b=20, l=20, r=20), xaxis=dict(tickformat="%d/%m"),
+                           legend=dict(orientation="h", y=-0.2))
+        st.plotly_chart(fig_, use_container_width=True, key=chave)
+        st.caption("Linhas pontilhadas = dias com visita registrada.")
+
+        tab = ev_[["Data", "Total", "Aprovados", "Nao_Aprovados", "Nao_Avaliados"]].copy()
+        tab["Δ Aprovados"] = tab["Aprovados"].diff().fillna(0).astype(int)
+        v_ = visitas_filtradas()
+        if len(v_):
+            datas = tab["Data"].tolist()
+            vis = []
+            for i, d in enumerate(datas):
+                antes = datas[i - 1] if i else pd.Timestamp.min
+                vis.append(int(((v_["_data"] > antes) & (v_["_data"] <= d)).sum()))
+            tab["Visitas no período"] = vis
+        tab["Data"] = tab["Data"].dt.strftime("%d/%m/%Y")
+        tab = tab.rename(columns={"Nao_Aprovados": "Não aprovados", "Nao_Avaliados": "Não avaliados"})
+        st.dataframe(tab, hide_index=True, use_container_width=True, key=chave + "_tab")
+
+    # --- 1) só a base do 1º ciclo: marco inicial + marcos gravados com a separação + situação de hoje
+    st.subheader("📈 Evolução por Data · base do 1º ciclo (sem os novos)")
     if not filtro_plataforma.startswith("Todas"):
         st.caption("A evolução é registrada com as duas plataformas somadas (filtro de plataforma não se aplica aqui).")
+    ev_base = evolucao_filtrada(RECORTE_BASE)
+    if filtro_plataforma.startswith("Todas") and len(alunos_base_f):
+        ult_ref = (pd.to_datetime(df_imports.sort_values("Data_Importacao").iloc[-1]["Data_Referencia"])
+                   if len(df_imports) else pd.Timestamp(agora().date()))
+        if ev_base.empty or ev_base["Data"].max() < ult_ref:
+            t_, a_, n_, v_ = contar(alunos_base_f)
+            hoje = pd.DataFrame([{"Data_Referencia": ult_ref.date().isoformat(), "Total": t_, "Aprovados": a_,
+                                  "Nao_Aprovados": n_, "Nao_Avaliados": v_, "Data": ult_ref}])
+            ev_base = pd.concat([ev_base, hoje], ignore_index=True)
+    if ev_base.empty:
+        st.info("Ainda não há marcos registrados.")
+    else:
+        grafico_evolucao(ev_base, "evol_base")
+        st.caption("Os pontos intermediários só existem a partir das importações feitas com esta versão do painel; "
+                   "antes disso, a linha liga o marco inicial à situação atual da base.")
+
+    # --- 2) com os estudantes novos (como era antes)
+    st.subheader("📈 Evolução por Data · com os estudantes novos")
     if ev.empty:
         st.info("Ainda não há marcos registrados. Eles são criados a cada importação de planilha "
                 "na aba 📁 Atualizar Base de Dados.")
     else:
-        ev_long = ev.melt(id_vars=["Data"], value_vars=["Aprovados", "Nao_Aprovados", "Nao_Avaliados"],
-                          var_name="Situação", value_name="Estudantes")
-        ev_long["Situação"] = ev_long["Situação"].map({"Aprovados": AP, "Nao_Aprovados": NAP, "Nao_Avaliados": NAV})
-        fig = px.line(ev_long, x="Data", y="Estudantes", color="Situação", markers=True, text="Estudantes",
-                      color_discrete_map=CORES_SIT, line_dash="Situação", symbol="Situação",
-                      line_dash_map={AP: "solid", NAP: "dash", NAV: "dot"},
-                      symbol_map={AP: "circle", NAP: "square", NAV: "diamond"})
-        fig.update_traces(textposition="top center", marker=dict(size=9), line=dict(width=3))
-        v = visitas_filtradas()
-        for d in sorted(v["_data"].dropna().dt.normalize().unique()) if len(v) else []:
-            fig.add_vline(x=pd.Timestamp(d).timestamp() * 1000, line_dash="dot", line_color="#94a3b8")
-        fig.update_layout(margin=dict(t=20, b=20, l=20, r=20), xaxis=dict(tickformat="%d/%m"),
-                          legend=dict(orientation="h", y=-0.2))
-        st.plotly_chart(fig, use_container_width=True)
-        st.caption("Linhas pontilhadas = dias com visita registrada.")
-
-        tab = ev[["Data", "Total", "Aprovados", "Nao_Aprovados", "Nao_Avaliados"]].copy()
-        tab["Δ Aprovados"] = tab["Aprovados"].diff().fillna(0).astype(int)
-        v = visitas_filtradas()
-        if len(v):
-            datas = tab["Data"].tolist()
-            vis = []
-            for i, d in enumerate(datas):
-                ini = datas[i - 1] if i else pd.Timestamp.min
-                vis.append(int(((v["_data"] > ini) & (v["_data"] <= d)).sum()))
-            tab["Visitas no período"] = vis
-        tab["Data"] = tab["Data"].dt.strftime("%d/%m/%Y")
-        tab = tab.rename(columns={"Nao_Aprovados": "Não aprovados", "Nao_Avaliados": "Não avaliados"})
-        st.dataframe(tab, hide_index=True, use_container_width=True)
+        grafico_evolucao(ev, "evol_todos")
 
     if st.session_state.is_admin and len(df_hist):
         with st.expander("🔑 Admin: limpar marcos do gráfico de evolução"):
