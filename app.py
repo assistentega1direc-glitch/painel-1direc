@@ -1798,7 +1798,50 @@ def montar_planilha_completa(result_limpo, df_avalia, data_ref, comp_painel=None
     reais = set(mk_comp[comp["Componente"] != SEM_COMPONENTE])
     comp = padronizar_comp(comp[~((comp["Componente"] == SEM_COMPONENTE) & mk_comp.isin(reais))])
 
+    # o que já entrou no painel e não veio no Redash do dia continua na planilha (com a última situação conhecida)
+    retidos = pd.DataFrame(columns=COMP_COLS)
+    if comp_painel is not None and len(comp_painel):
+        chave = lambda d: list(zip(d["Matrícula"].map(key_mat), d["Plataforma"].astype(str),
+                                   d["Componente"].map(norm_txt)))
+        ja = set(chave(comp))
+        cp = comp_painel[comp_painel["Componente"] != SEM_COMPONENTE]
+        cp = cp[[k not in ja for k in chave(cp)]]
+        if len(cp):
+            retidos = cp[COMP_COLS].copy()
+            comp = padronizar_comp(pd.concat([comp, retidos], ignore_index=True))
+            mk_comp = comp["Matrícula"].map(key_mat)
+            reais = set(mk_comp[comp["Componente"] != SEM_COMPONENTE])
+            comp = padronizar_comp(comp[~((comp["Componente"] == SEM_COMPONENTE) & mk_comp.isin(reais))])
+
     est, comp_out = montar_tabelas(comp, iso, turmas_do_redash(result_limpo), comp_painel)
+    fora = pd.DataFrame(columns=list(est.columns) + ["Fora do Redash do dia"])
+    est["Fora do Redash do dia"] = ""
+    if len(retidos):
+        data_br = fmt_data_br(iso)
+        mk_ret = retidos["Matrícula"].map(key_mat)
+        ult = retidos.assign(_mk=mk_ret).groupby("_mk")["Atualizado em"].agg(
+            lambda x: max((v for v in x.astype(str) if v and v != "nan"), default=""))
+        comps_ret = retidos.assign(_mk=mk_ret).groupby("_mk")["Componente"].agg(lambda x: ", ".join(sorted(set(x))))
+        mk_est = est["Matrícula"].map(key_mat)
+        # estudante que só existe no painel: nenhum componente no Redash do dia nem na base oficial
+        presentes_dia = set(k for k, _, _ in ja)
+        def marca(k):
+            if k not in comps_ret.index:
+                return ""
+            u = f" (última atualização {fmt_data_br(ult[k])})" if ult.get(k) else ""
+            if k not in presentes_dia:
+                return f"Não consta no Redash de {data_br}: mantida a situação do painel{u}"
+            return f"Componentes mantidos do painel, ausentes no Redash de {data_br}: {comps_ret[k]}{u}"
+        est["Fora do Redash do dia"] = mk_est.map(marca)
+        mk_c = comp_out["Matrícula"].map(key_mat)
+        ret_set = set(zip(mk_ret, retidos["Plataforma"].astype(str), retidos["Componente"].map(norm_txt)))
+        comp_out["Fora do Redash do dia"] = [
+            f"Mantido do painel (não consta no Redash de {data_br})" if (k, p, norm_txt(c_)) in ret_set else ""
+            for k, p, c_ in zip(mk_c, comp_out["Plataforma"].astype(str), comp_out["Componente"])]
+        fora = est[est["Fora do Redash do dia"] != ""]
+    else:
+        comp_out["Fora do Redash do dia"] = ""
+    n_fora_est = int(est["Fora do Redash do dia"].str.startswith("Não consta").sum())
 
     sem = []
     for plat, s in stats.items():
@@ -1812,11 +1855,15 @@ def montar_planilha_completa(result_limpo, df_avalia, data_ref, comp_painel=None
     n_sem = sem.drop_duplicates(["Nome", "Escola"]).shape[0] if len(sem) else 0
     resumo = resumo_geral(est, "Planilha completa RAPP · 1ª DIREC", iso, extras=[
         ["Estudantes sem matrícula no Redash (fora da planilha, ver aba 'Sem matrícula')", n_sem],
+        ["Estudantes do painel que não constam no Redash do dia (mantidos com a última situação, ver aba 'Fora do Redash')",
+         n_fora_est],
+        ["Estudantes com algum componente que não consta no Redash do dia (mantido do painel)",
+         int(est["Fora do Redash do dia"].str.startswith("Componentes").sum())],
         ["Fontes", "Planilha tratada + master + Redash do 1º ciclo (fim do 1º ciclo), Redash do dia limpo"
                    + (" e Avalia mais recente" if df_avalia is not None else " (Avalia não enviado: mantida a situação anterior)")],
     ])
     return {"estudantes": est, "componentes": comp_out, "sem_matricula": sem, "resumo": resumo,
-            "por_escola": resumo_por_escola(est), "comp": comp}
+            "por_escola": resumo_por_escola(est), "comp": comp, "fora": fora}
 
 
 def planilha_completa_excel(pc):
@@ -1830,6 +1877,7 @@ def planilha_completa_excel(pc):
         "EJA": est[est["EJA"] != ""],
         "Busca ativa": est[est["Busca ativa"] != ""],
         "EJA - faz RAPP": est[est["Pendência EJA"] != ""],
+        "Fora do Redash": pc.get("fora", est.iloc[0:0]),
         "Sem matrícula": pc["sem_matricula"],
     })
 
@@ -2829,7 +2877,8 @@ elif aba == "🧹 Limpeza do Redash":
         st.markdown("### 📋 Planilha completa (todos os estudantes)")
         st.caption("Base do fim do 1º ciclo (planilha tratada + master) + Redash do dia limpo"
                    + (" + Avalia enviado." if df_av is not None else ". Sem Avalia novo: fica a situação que já estava na base.")
-                   + " Inclui quem não aparece no Redash do dia (não avaliados e aprovados do 1º ciclo). "
+                   + " Inclui quem não aparece no Redash do dia (não avaliados e aprovados do 1º ciclo) e quem já "
+                     "entrou no painel em importações anteriores mas sumiu do Redash (fica com a última situação). "
                      "Não altera o painel.")
         est_pc = pc["estudantes"]
         vc_pc = est_pc["Situação do aluno"].value_counts()
@@ -2845,6 +2894,13 @@ elif aba == "🧹 Limpeza do Redash":
                     f"<span style='background:#{COR_NOVATO};padding:2px 8px;border-radius:4px'>Novato</span> "
                     f"<span style='background:#{COR_EJA};padding:2px 8px;border-radius:4px'>EJA</span>",
                     unsafe_allow_html=True)
+        if "Fora do Redash do dia" in est_pc.columns:
+            n_f = int(est_pc["Fora do Redash do dia"].str.startswith("Não consta").sum())
+            n_fc = int(est_pc["Fora do Redash do dia"].str.startswith("Componentes").sum())
+            if n_f or n_fc:
+                st.info(f"📌 {n_f} estudante(s) do painel não constam no Redash de hoje e {n_fc} têm componente(s) "
+                        "que sumiram do Redash. Eles **continuam na planilha** com a última situação registrada no painel "
+                        "(coluna *Fora do Redash do dia* e aba **Fora do Redash**).")
         st.caption(f"🩷 Busca ativa: {int((est_pc['Busca ativa'] != '').sum())} estudantes · "
                    f"⬜ EJA com pendência só na modalidade EJA (não fazem RAPP): "
                    f"{int(est_pc['Pendência EJA'].str.startswith('Não faz RAPP').sum())}")
