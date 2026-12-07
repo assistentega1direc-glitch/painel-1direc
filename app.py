@@ -3038,14 +3038,8 @@ elif aba == ABA_ESCOLA:
         sits_pdf = st.multiselect("Situações no PDF", ORDEM_SIT + [OPC_EVADIDO], default=ORDEM_SIT + [OPC_EVADIDO],
                                   key="pdf_sits",
                                   help=f"Tire '{OPC_EVADIDO}' para deixar fora os estudantes que a escola informou "
-                                       "na busca ativa como evadidos ou que deixaram de frequentar. Deixe **só** "
-                                       f"'{OPC_EVADIDO}' para gerar um PDF apenas com esses estudantes.")
-        so_evad_x = OPC_EVADIDO in sits_pdf and not any(s_ in ORDEM_SIT for s_ in sits_pdf)
-        if so_evad_x:  # só os evadidos / deixou de frequentar, com todos os componentes deles
-            evad_x = set(est_xf.loc[est_xf["Busca ativa"].map(eh_evadido), "Matrícula"])
-            comp_pdf = comp_xf[comp_xf["Matrícula"].isin(evad_x)].copy()
-        else:
-            comp_pdf = comp_xf[comp_xf["Situação"].isin(sits_pdf)].copy()
+                                       "na busca ativa como evadidos ou que deixaram de frequentar.")
+        comp_pdf = comp_xf[comp_xf["Situação"].isin(sits_pdf)].copy()
         comp_pdf["Busca ativa"] = comp_pdf["Matrícula"].map(
             est_xf.drop_duplicates("Matrícula").set_index("Matrícula")["Busca ativa"]).fillna("")
         if OPC_EVADIDO not in sits_pdf:
@@ -3054,15 +3048,12 @@ elif aba == ABA_ESCOLA:
             if evad_x:
                 st.caption(f"{len(evad_x)} estudante(s) evadido(s) / que deixaram de frequentar ficaram fora do PDF.")
         if comp_pdf.empty:
-            st.info("Nenhum estudante desta escola foi informado como evadido ou que deixou de frequentar na busca ativa."
-                    if so_evad_x else "Nenhum componente com essas situações.")
+            st.info("Nenhum componente com essas situações.")
         else:
             filtros = []
             if set(sits_x) != set(ORDEM_SIT):
                 filtros.append("estudantes " + ", ".join(s.lower() for s in sits_x))
-            if so_evad_x:
-                filtros.append("somente evadidos/deixou de frequentar (busca ativa)")
-            elif not set(ORDEM_SIT) <= set(sits_pdf):
+            if not set(ORDEM_SIT) <= set(sits_pdf):
                 filtros.append("componentes " + ", ".join(s.lower() for s in sits_pdf if s in ORDEM_SIT))
             if OPC_EVADIDO not in sits_pdf:
                 filtros.append("sem evadidos/deixou de frequentar")
@@ -3096,9 +3087,7 @@ elif aba == ABA_GRUPO:
                             key="g_sits",
                             help=f"Situação = componentes listados por escola. Tire '{OPC_EVADIDO}' para deixar fora "
                                  "(do resumo e das listas) os estudantes que a escola informou na busca ativa "
-                                 f"como evadidos ou que deixaram de frequentar. Deixe **só** '{OPC_EVADIDO}' para "
-                                 "gerar o PDF apenas com esses estudantes.")
-    so_evad_g = OPC_EVADIDO in sits_g and not any(s_ in ORDEM_SIT for s_ in sits_g)
+                                 "como evadidos ou que deixaram de frequentar.")
     detalhar_g = h2.checkbox("Incluir a lista de estudantes de cada escola", value=True, key="g_det")
     if not sel_esc_g:
         st.info("Escolha ao menos uma escola.")
@@ -3112,13 +3101,6 @@ elif aba == ABA_GRUPO:
         n_evad_g = int(evad_g.sum())
         est_g = est_g[~evad_g]
         comp_g = comp_g[comp_g["Matrícula"].isin(set(est_g["Matrícula"]))]
-    if so_evad_g and len(est_g):
-        est_g = est_g[est_g["Busca ativa"].map(eh_evadido)]
-        comp_g = comp_g[comp_g["Matrícula"].isin(set(est_g["Matrícula"]))]
-        if est_g.empty:
-            st.info("Nenhum estudante dessas escolas foi informado como evadido ou que deixou de frequentar na busca ativa.")
-            st.stop()
-        st.caption("Mostrando somente os estudantes informados na busca ativa como evadidos / que deixaram de frequentar.")
     resumo_g = resumo_escolas_grupo(est_g)
     tot_g = resumo_g.iloc[-1] if len(resumo_g) else None
 
@@ -3134,17 +3116,14 @@ elif aba == ABA_GRUPO:
     st.dataframe(resumo_g, hide_index=True, use_container_width=True)
 
     filtros_g = []
-    if so_evad_g:
-        filtros_g.append("somente evadidos/deixou de frequentar (busca ativa)")
-    elif not set(ORDEM_SIT) <= set(sits_g):
+    if not set(ORDEM_SIT) <= set(sits_g):
         filtros_g.append("componentes " + ", ".join(s.lower() for s in sits_g if s in ORDEM_SIT))
     if OPC_EVADIDO not in sits_g:
         filtros_g.append("sem evadidos/deixou de frequentar")
     if len(sel_esc_g) < len(escolas_g):
         filtros_g.append(f"{len(sel_esc_g)} de {len(escolas_g)} escolas")
     ult_g = fmt_data_br(df_imports.sort_values("Data_Importacao").iloc[-1]["Data_Referencia"]) if len(df_imports) else ""
-    comp_pdf_g = (comp_g.copy() if so_evad_g
-                  else comp_g[comp_g["Situação"].isin([s_ for s_ in sits_g if s_ in ORDEM_SIT])].copy())
+    comp_pdf_g = comp_g[comp_g["Situação"].isin([s_ for s_ in sits_g if s_ in ORDEM_SIT])].copy()
     _ba_g = est_g.drop_duplicates(["Escola", "Matrícula"]).set_index(["Escola", "Matrícula"])["Busca ativa"]
     comp_pdf_g["Busca ativa"] = [_ba_g.get((e_, m_), "") for e_, m_ in zip(comp_pdf_g["Escola"], comp_pdf_g["Matrícula"])]
     comp_pdf_g["Busca ativa"] = comp_pdf_g["Busca ativa"].fillna("")
