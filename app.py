@@ -1553,81 +1553,214 @@ def excel_rapp(abas):
     return buf.getvalue()
 
 
-def pdf_escola(escola, comp, tutor="", base_em="", filtro_txt=""):
-    """PDF (A4 deitado) com a situação de cada estudante por componente, para o tutor enviar à escola."""
-    import io
+OPC_EVADIDO = "Evadido/Deixou de frequentar"
+
+
+def eh_evadido(sit_busca):
+    """Busca ativa: evadido ou deixou de frequentar (saem da contagem quando o filtro pede)."""
+    k = norm_txt(sit_busca)
+    return ("EVADIDO" in k) or ("DEIXOU DE FREQUENTAR" in k)
+
+
+def situacao_busca_ativa(df):
+    """Situação informada na busca ativa para cada linha de df (colunas Matrícula, Nome, Escola)."""
+    ba, _ = tabelas_marcacao()
+    if df.empty or not len(ba):
+        return pd.Series("", index=df.index, dtype=str)
+    sit = {}
+    for r in ba.to_dict("records"):
+        k = key_mat(r.get("Matrícula", "")) or ("NOME:" + norm_txt(r["Nome"]) + "|" + key_escola(r["Escola"]))
+        sit[k] = r["Situação busca ativa"]
+    mk = df["Matrícula"].map(key_mat)
+    kn = "NOME:" + df["Nome"].map(norm_txt) + "|" + df["Escola"].map(key_escola)
+    return pd.Series([sit.get(a) or sit.get(b) or "" for a, b in zip(mk, kn)], index=df.index, dtype=str)
+
+
+def _pdf_base():
+    from reportlab.lib import colors
+    from reportlab.lib.styles import ParagraphStyle
+    azul = colors.HexColor("#1F4E79")
+    return {
+        "azul": azul,
+        "tit": ParagraphStyle("t", fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=azul),
+        "sub": ParagraphStyle("s", fontName="Helvetica", fontSize=9, leading=12, textColor=colors.HexColor("#374151")),
+        "esc": ParagraphStyle("e", fontName="Helvetica-Bold", fontSize=11, leading=14, textColor=azul),
+        "cel": ParagraphStyle("c", fontName="Helvetica", fontSize=8, leading=9.5),
+        "celb": ParagraphStyle("cb", fontName="Helvetica-Bold", fontSize=8, leading=9.5),
+        "cab": ParagraphStyle("h", fontName="Helvetica-Bold", fontSize=8, leading=9.5, textColor=colors.white),
+        "cor_sit": {AP: "#047857", NAP: "#BE123C", NAV: "#B45309"},
+    }
+
+
+def _pdf_doc(buf, titulo):
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate
+    return SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=10 * mm, rightMargin=10 * mm,
+                             topMargin=10 * mm, bottomMargin=12 * mm, title=titulo, author="1ª DIREC - RAPP 2026")
+
+
+def _pdf_rodape(texto):
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4, landscape
     from reportlab.lib.units import mm
-    from reportlab.lib.styles import ParagraphStyle
-    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-    from xml.sax.saxutils import escape
-
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=10 * mm, rightMargin=10 * mm,
-                            topMargin=10 * mm, bottomMargin=12 * mm,
-                            title=f"RAPP - {escola}", author="1ª DIREC - RAPP 2026")
-    azul = colors.HexColor("#1F4E79")
-    st_tit = ParagraphStyle("t", fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=azul)
-    st_sub = ParagraphStyle("s", fontName="Helvetica", fontSize=9, leading=12, textColor=colors.HexColor("#374151"))
-    st_cel = ParagraphStyle("c", fontName="Helvetica", fontSize=8, leading=9.5)
-    st_cab = ParagraphStyle("h", fontName="Helvetica-Bold", fontSize=8, leading=9.5, textColor=colors.white)
-    cor_sit = {AP: "#047857", NAP: "#BE123C", NAV: "#B45309"}
-
-    d = comp.copy()
-    ordem_sit = {NAP: 0, NAV: 1, AP: 2}
-    d = d.sort_values(["Série", "Nome", "Plataforma", "Componente"])
-    vc = d["Situação"].value_counts()
-    elems = [Paragraph("RAPP 2026 · Situação dos estudantes por componente", st_tit),
-             Paragraph(f"<b>{escola}</b>", st_sub)]
-    linha = []
-    if tutor:
-        linha.append(f"Professor(a) tutor(a): {escape(tutor)}")
-    if base_em:
-        linha.append(f"Dados do painel atualizados em {base_em}")
-    linha.append(f"Gerado em {agora():%d/%m/%Y %H:%M}")
-    elems.append(Paragraph(" · ".join(linha), st_sub))
-    elems.append(Paragraph(
-        f"{d['Matrícula'].nunique()} estudantes · {len(d)} componentes: "
-        f"<font color='{cor_sit[AP]}'><b>{int(vc.get(AP, 0))} aprovados</b></font> · "
-        f"<font color='{cor_sit[NAP]}'><b>{int(vc.get(NAP, 0))} não aprovados</b></font> · "
-        f"<font color='{cor_sit[NAV]}'><b>{int(vc.get(NAV, 0))} não avaliados</b></font>"
-        + (f" · Filtro: {escape(filtro_txt)}" if filtro_txt else ""), st_sub))
-    elems.append(Spacer(1, 4 * mm))
-
-    cab = ["Matrícula", "Nome", "Série", "Turno", "Plataforma", "Componente", "Nota", "Situação"]
-    dados = [[Paragraph(c, st_cab) for c in cab]]
-    for r in d.to_dict("records"):
-        sit = r.get("Situação", "")
-        dados.append([
-            Paragraph(escape(str(r.get("Matrícula", ""))), st_cel),
-            Paragraph(escape(str(r.get("Nome", ""))), st_cel),
-            Paragraph(escape(str(r.get("Série", ""))), st_cel),
-            Paragraph(escape(str(r.get("Turno", "")).title()), st_cel),
-            Paragraph(escape(str(r.get("Plataforma", ""))), st_cel),
-            Paragraph(escape(str(r.get("Componente", ""))), st_cel),
-            Paragraph(escape(str(r.get("Nota", ""))), st_cel),
-            Paragraph(f"<font color='{cor_sit.get(sit, '#111827')}'><b>{escape(str(sit))}</b></font>", st_cel),
-        ])
-    larg = [26, 70, 32, 22, 20, 56, 22, 29]
-    t = Table(dados, colWidths=[w * mm for w in larg], repeatRows=1)
-    estilo = [("BACKGROUND", (0, 0), (-1, 0), azul),
-              ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-              ("LINEBELOW", (0, 0), (-1, -1), 0.25, colors.HexColor("#D1D5DB")),
-              ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5)]
-    for i in range(1, len(dados)):
-        if i % 2 == 0:
-            estilo.append(("BACKGROUND", (0, i), (-1, i), colors.HexColor("#F3F6FA")))
-    t.setStyle(TableStyle(estilo))
-    elems.append(t)
 
     def rodape(canvas, doc_):
         canvas.saveState()
         canvas.setFont("Helvetica", 7.5)
         canvas.setFillColor(colors.HexColor("#6B7280"))
-        canvas.drawString(10 * mm, 6 * mm, f"RAPP 2026 · 1ª DIREC · {escola}")
+        canvas.drawString(10 * mm, 6 * mm, texto[:150])
         canvas.drawRightString(landscape(A4)[0] - 10 * mm, 6 * mm, f"Página {doc_.page}")
         canvas.restoreState()
+    return rodape
+
+
+def _pdf_bloco_escola(escola, comp, E, tutor="", base_em="", filtro_txt="", titulo_geral=True):
+    """Cabeçalho da escola + tabela estudante x componente (lista de flowables)."""
+    from reportlab.lib import colors
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Table, TableStyle, Paragraph, Spacer
+    from xml.sax.saxutils import escape
+    d = comp.sort_values(["Série", "Nome", "Plataforma", "Componente"])
+    vc = d["Situação"].value_counts()
+    cs = E["cor_sit"]
+    elems = []
+    if titulo_geral:
+        elems += [Paragraph("RAPP 2026 · Situação dos estudantes por componente", E["tit"]),
+                  Paragraph(f"<b>{escape(escola)}</b>", E["sub"])]
+    else:
+        elems.append(Paragraph(escape(escola), E["esc"]))
+    linha = []
+    if tutor:
+        linha.append(f"Professor(a) tutor(a): {escape(tutor)}")
+    if base_em:
+        linha.append(f"Dados do painel atualizados em {base_em}")
+    if titulo_geral:
+        linha.append(f"Gerado em {agora():%d/%m/%Y %H:%M}")
+    if linha:
+        elems.append(Paragraph(" · ".join(linha), E["sub"]))
+    elems.append(Paragraph(
+        f"{d['Matrícula'].nunique()} estudantes · {len(d)} componentes: "
+        f"<font color='{cs[AP]}'><b>{int(vc.get(AP, 0))} aprovados</b></font> · "
+        f"<font color='{cs[NAP]}'><b>{int(vc.get(NAP, 0))} não aprovados</b></font> · "
+        f"<font color='{cs[NAV]}'><b>{int(vc.get(NAV, 0))} não avaliados</b></font>"
+        + (f" · Filtro: {escape(filtro_txt)}" if filtro_txt else ""), E["sub"]))
+    if "Busca ativa" in d.columns:
+        ba_alunos = d.drop_duplicates("Matrícula")["Busca ativa"].fillna("").astype(str)
+        ba_alunos = ba_alunos[ba_alunos != ""]
+        elems.append(Paragraph(
+            "Busca ativa: " + (f"{len(ba_alunos)} estudantes com situação informada pela escola ("
+                               + ", ".join(f"{q} {s_.lower()}" for s_, q in ba_alunos.value_counts().items()) + ")"
+                               if len(ba_alunos) else "a escola ainda não informou a situação de nenhum estudante desta lista"),
+            E["sub"]))
+    elems.append(Spacer(1, 3 * mm))
+    if d.empty:
+        elems.append(Paragraph("Nenhum componente com os filtros escolhidos.", E["sub"]))
+        return elems
+    com_ba = "Busca ativa" in d.columns
+    cab = ["Matrícula", "Nome", "Série", "Turno", "Plataforma", "Componente", "Nota", "Situação"]
+    dados = [[Paragraph(c, E["cab"]) for c in cab + (["Busca ativa"] if com_ba else [])]]
+    for r in d.to_dict("records"):
+        sit = r.get("Situação", "")
+        linha_ = ([Paragraph(escape(str(r.get(c, "") if c != "Turno" else str(r.get(c, "")).title())), E["cel"])
+                   for c in cab[:-1]]
+                  + [Paragraph(f"<font color='{cs.get(sit, '#111827')}'><b>{escape(str(sit))}</b></font>", E["cel"])])
+        if com_ba:
+            ba_ = str(r.get("Busca ativa", "") or "")
+            cor_ = "#B91C1C" if any(g in norm_txt(ba_) for g in BUSCA_GRAVE) else "#6D28D9"
+            linha_.append(Paragraph(f"<font color='{cor_}'>{escape(ba_)}</font>" if ba_ else "", E["cel"]))
+        dados.append(linha_)
+    larg_ = [24, 59, 28, 20, 21, 48, 20, 27, 30] if com_ba else [26, 70, 32, 22, 20, 56, 22, 29]
+    t = Table(dados, colWidths=[w * mm for w in larg_], repeatRows=1)
+    estilo = [("BACKGROUND", (0, 0), (-1, 0), E["azul"]), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+              ("LINEBELOW", (0, 0), (-1, -1), 0.25, colors.HexColor("#D1D5DB")),
+              ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5)]
+    estilo += [("BACKGROUND", (0, i), (-1, i), colors.HexColor("#F3F6FA")) for i in range(2, len(dados), 2)]
+    t.setStyle(TableStyle(estilo))
+    elems.append(t)
+    return elems
+
+
+def pdf_escola(escola, comp, tutor="", base_em="", filtro_txt=""):
+    """PDF (A4 deitado) com a situação de cada estudante por componente, para o tutor enviar à escola."""
+    import io
+    buf = io.BytesIO()
+    doc = _pdf_doc(buf, f"RAPP - {escola}")
+    E = _pdf_base()
+    rodape = _pdf_rodape(f"RAPP 2026 · 1ª DIREC · {escola}")
+    doc.build(_pdf_bloco_escola(escola, comp, E, tutor, base_em, filtro_txt), onFirstPage=rodape, onLaterPages=rodape)
+    return buf.getvalue()
+
+
+def resumo_escolas_grupo(est):
+    """Quantitativo por escola (estudantes únicos), com a linha de total no fim."""
+    cols = ["Escola", "Assessor(a)", "Professor tutor", "Estudantes", "Aprovados", "Não aprovados", "Não avaliados",
+            "Pendentes", "Busca ativa"]
+    if est.empty:
+        return pd.DataFrame(columns=cols)
+    r = est.groupby("Escola").agg(**{
+        "Professor tutor": ("Professor tutor", lambda x: x.mode().iat[0] if len(x.mode()) else ""),
+        "Estudantes": ("Matrícula", "size"),
+        "Aprovados": ("Situação do aluno", lambda x: int((x == AP).sum())),
+        "Não aprovados": ("Situação do aluno", lambda x: int((x == NAP).sum())),
+        "Não avaliados": ("Situação do aluno", lambda x: int((x == NAV).sum()))}).reset_index()
+    r["Assessor(a)"] = r["Escola"].map(lambda e: MAPA_ART.get(e, {}).get("Assessor(a)", "Não Informado"))
+    r["Pendentes"] = r["Não aprovados"] + r["Não avaliados"]
+    if "Busca ativa" in est.columns:
+        ba_n = est[est["Busca ativa"].fillna("") != ""].groupby("Escola").size()
+        ba_g = est[est["Busca ativa"].map(lambda v: any(g in norm_txt(v) for g in ("EVADIDO", "DEIXOU DE FREQUENTAR")))] \
+            .groupby("Escola").size()
+        r["Busca ativa"] = [f"Respondeu: {int(ba_n[e])}" + (f" ({int(ba_g.get(e, 0))} evad./deixou)" if ba_g.get(e, 0) else "")
+                            if e in ba_n.index else "Não respondeu" for e in r["Escola"]]
+        n_resp = int(r["Busca ativa"].str.startswith("Respondeu").sum())
+    else:
+        r["Busca ativa"], n_resp = "", 0
+    r = r.sort_values(["Pendentes", "Estudantes"], ascending=False)[cols]
+    tot = {"Escola": f"TOTAL ({len(r)} escolas)", "Assessor(a)": "", "Professor tutor": "",
+           "Busca ativa": f"{n_resp} de {len(r)} responderam"}
+    tot.update({c: int(r[c].sum()) for c in cols[3:8]})
+    return pd.concat([r, pd.DataFrame([tot])], ignore_index=True)
+
+
+def pdf_grupo(tipo, nome, resumo, blocos, base_em="", filtro_txt=""):
+    """PDF compilado de um professor tutor ou assessor: tabela-resumo de todas as escolas e, se pedido,
+    a lista de estudantes x componentes de cada escola (uma escola por página)."""
+    import io
+    from reportlab.lib import colors
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Table, TableStyle, Paragraph, Spacer, PageBreak
+    from xml.sax.saxutils import escape
+    buf = io.BytesIO()
+    doc = _pdf_doc(buf, f"RAPP - {tipo} {nome}")
+    E = _pdf_base()
+    elems = [Paragraph(f"RAPP 2026 · Situação das escolas · {escape(tipo)}: {escape(nome)}", E["tit"])]
+    linha = [f"{len(resumo) - 1} escolas"]
+    if base_em:
+        linha.append(f"Dados do painel atualizados em {base_em}")
+    linha.append(f"Gerado em {agora():%d/%m/%Y %H:%M}")
+    if filtro_txt:
+        linha.append(f"Filtro: {escape(filtro_txt)}")
+    elems += [Paragraph(" · ".join(linha), E["sub"]), Spacer(1, 4 * mm)]
+    cab = list(resumo.columns)
+    dados = [[Paragraph(c, E["cab"]) for c in cab]]
+    for i, r in enumerate(resumo.to_dict("records")):
+        total = i == len(resumo) - 1
+        st_ = E["celb"] if total else E["cel"]
+        dados.append([Paragraph(escape(str(r[c])), st_) for c in cab])
+    t = Table(dados, colWidths=[w * mm for w in [78, 25, 25, 21, 21, 23, 23, 21, 40]], repeatRows=1)
+    estilo = [("BACKGROUND", (0, 0), (-1, 0), E["azul"]), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+              ("ALIGN", (3, 0), (7, -1), "RIGHT"),
+              ("LINEBELOW", (0, 0), (-1, -1), 0.25, colors.HexColor("#D1D5DB")),
+              ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+              ("BACKGROUND", (0, len(dados) - 1), (-1, len(dados) - 1), colors.HexColor("#DBEAFE")),
+              ("LINEABOVE", (0, len(dados) - 1), (-1, len(dados) - 1), 1, E["azul"])]
+    estilo += [("BACKGROUND", (0, i), (-1, i), colors.HexColor("#F3F6FA")) for i in range(2, len(dados) - 1, 2)]
+    t.setStyle(TableStyle(estilo))
+    elems.append(t)
+    for escola, tutor, comp in blocos:
+        elems.append(PageBreak())
+        elems += _pdf_bloco_escola(escola, comp, E, tutor=tutor, titulo_geral=False)
+    rodape = _pdf_rodape(f"RAPP 2026 · 1ª DIREC · {tipo}: {nome}")
     doc.build(elems, onFirstPage=rodape, onLaterPages=rodape)
     return buf.getvalue()
 
@@ -1768,6 +1901,7 @@ ESCOLAS = sorted(df_cons["Escola"].unique())
 # ============================================================
 ABA_VISITAS = "Registro de Visitas & Campo"
 ABA_ESCOLA = "🏫 Dados de uma Escola"
+ABA_GRUPO = "📄 PDFs por Tutor / Assessor"
 opcoes_menu = [
     "Visão Geral",
     "Escolas Prioritárias (25)",
@@ -1777,6 +1911,7 @@ opcoes_menu = [
     "📁 Atualizar Base de Dados",
     "🧹 Limpeza do Redash",
     ABA_ESCOLA,
+    ABA_GRUPO,
     "Relatório Executivo / WhatsApp",
 ]
 KEY_ESC_FORM = "sel_escola_form"
@@ -2012,6 +2147,48 @@ if aba == "Visão Geral":
         with cn2:
             st.subheader(f"Só os Estudantes Novos ({len(alunos_novos_f):,})".replace(",", "."))
             rosca(alunos_novos_f, "rosca_novos")
+
+    with st.expander("🚸 Situação considerando a busca ativa (sem evadidos / deixou de frequentar)"):
+        ba_vg, _ = tabelas_marcacao()
+        if not len(ba_vg):
+            st.info("Nenhuma resposta da busca ativa salva no painel. Envie o formulário em 🧹 Limpeza do Redash → "
+                    "📋 Busca ativa e base EJA.")
+        else:
+            rec_vg = st.radio("Estudantes", ["Base do 1º ciclo (sem os novos)", "Com os estudantes novos"],
+                              horizontal=True, key="vg_ba_rec")
+            alunos_r = alunos_base_f if rec_vg.startswith("Base") else alunos_f
+            sba = situacao_busca_ativa(alunos_r)
+            fora = sba.map(eh_evadido)
+            ajust = alunos_r[~fora]
+            t0, a0, n0, v0 = contar(alunos_r)
+            t1, a1, n1, v1 = contar(ajust)
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric("Total de Estudantes", f"{t1:,}".replace(",", "."), delta=int(t1 - t0) or None, delta_color="off")
+            b2.metric("Aprovados / Liberados", f"{a1:,}".replace(",", "."), delta=int(a1 - a0) or None, delta_color="off")
+            b3.metric("Não Aprovados", f"{n1:,}".replace(",", "."), delta=int(n1 - n0) or None, delta_color="off")
+            b4.metric("Não Avaliados", f"{v1:,}".replace(",", "."), delta=int(v1 - v0) or None, delta_color="off")
+            vc_f = sba[fora].value_counts()
+            atual_ba = ba_vg["Atualizado em"].dropna().astype(str)
+            st.caption(f"Saem da contagem {int(fora.sum())} estudantes informados pelas escolas na busca ativa: "
+                       + ", ".join(f"{q} {s_.lower()}" for s_, q in vc_f.items())
+                       + (f" (busca ativa salva em {atual_ba.iloc[-1]})" if len(atual_ba) else "")
+                       + ". As variações mostram a diferença em relação aos números sem essa retirada. "
+                         "Os números principais do painel não mudam.")
+            gb1, gb2 = st.columns(2)
+            with gb1:
+                st.subheader("Status por Situação (sem evadidos)")
+                rosca(ajust, "rosca_busca")
+            with gb2:
+                st.subheader("Antes x depois da retirada")
+                comp_ba = pd.DataFrame({
+                    "Situação": ORDEM_SIT * 2,
+                    "Recorte": ["Antes"] * 3 + ["Sem evadidos / deixou de frequentar"] * 3,
+                    "Estudantes": [a0, n0, v0, a1, n1, v1]})
+                fig_ba = px.bar(comp_ba, x="Situação", y="Estudantes", color="Recorte", barmode="group", text="Estudantes",
+                                color_discrete_sequence=["#cbd5e1", "#1F4E79"])
+                fig_ba.update_layout(margin=dict(t=20, b=20, l=20, r=20), legend=dict(orientation="h", y=-0.2),
+                                     legend_title_text="")
+                st.plotly_chart(fig_ba, use_container_width=True, key="barra_busca")
 
     with st.expander("🔎 Conferência dos números (por plataforma)"):
         linhas_conf = []
@@ -2802,16 +2979,28 @@ elif aba == ABA_ESCOLA:
         st.markdown("**📄 PDF para enviar à escola**")
         st.caption("Uma linha por estudante e componente: matrícula, nome, série, turno, plataforma, componente, "
                    "nota e situação. Respeita os filtros acima.")
-        sits_pdf = st.multiselect("Situações no PDF", ORDEM_SIT, default=ORDEM_SIT, key="pdf_sits")
-        comp_pdf = comp_xf[comp_xf["Situação"].isin(sits_pdf)]
+        sits_pdf = st.multiselect("Situações no PDF", ORDEM_SIT + [OPC_EVADIDO], default=ORDEM_SIT + [OPC_EVADIDO],
+                                  key="pdf_sits",
+                                  help=f"Tire '{OPC_EVADIDO}' para deixar fora os estudantes que a escola informou "
+                                       "na busca ativa como evadidos ou que deixaram de frequentar.")
+        comp_pdf = comp_xf[comp_xf["Situação"].isin(sits_pdf)].copy()
+        comp_pdf["Busca ativa"] = comp_pdf["Matrícula"].map(
+            est_xf.drop_duplicates("Matrícula").set_index("Matrícula")["Busca ativa"]).fillna("")
+        if OPC_EVADIDO not in sits_pdf:
+            evad_x = set(est_xf.loc[est_xf["Busca ativa"].map(eh_evadido), "Matrícula"])
+            comp_pdf = comp_pdf[~comp_pdf["Matrícula"].isin(evad_x)]
+            if evad_x:
+                st.caption(f"{len(evad_x)} estudante(s) evadido(s) / que deixaram de frequentar ficaram fora do PDF.")
         if comp_pdf.empty:
             st.info("Nenhum componente com essas situações.")
         else:
             filtros = []
             if set(sits_x) != set(ORDEM_SIT):
                 filtros.append("estudantes " + ", ".join(s.lower() for s in sits_x))
-            if set(sits_pdf) != set(ORDEM_SIT):
-                filtros.append("componentes " + ", ".join(s.lower() for s in sits_pdf))
+            if not set(ORDEM_SIT) <= set(sits_pdf):
+                filtros.append("componentes " + ", ".join(s.lower() for s in sits_pdf if s in ORDEM_SIT))
+            if OPC_EVADIDO not in sits_pdf:
+                filtros.append("sem evadidos/deixou de frequentar")
             filtros += [m.lower() for m in marcas_x]
             if busca_x:
                 filtros.append(f"busca '{busca_x}'")
@@ -2823,6 +3012,98 @@ elif aba == ABA_ESCOLA:
                                    file_name=f"RAPP_{key_escola(escola_x)[:40].replace(' ', '_')}_{agora():%d.%m}.pdf")
             except Exception as ex:
                 st.error(f"Não foi possível gerar o PDF: {ex}")
+
+# ==========================================
+# ABA: PDFs POR PROFESSOR TUTOR / ASSESSOR
+# ==========================================
+elif aba == ABA_GRUPO:
+    st.title("📄 PDFs por Professor Tutor / Assessor")
+    st.markdown("Quantitativo de todas as escolas de um professor tutor ou assessor, num PDF só ou em um PDF por escola.")
+    g1, g2 = st.columns([1, 2])
+    tipo_g = g1.radio("Agrupar por", ["Professor tutor", "Assessor(a)"], horizontal=True, key="g_tipo")
+    nomes_g = sorted(v for v in df_comp[tipo_g].dropna().astype(str).unique() if v.strip())
+    nome_g = g2.selectbox(tipo_g, nomes_g, key=f"g_nome_{tipo_g}")
+    escolas_g = sorted(df_comp.loc[df_comp[tipo_g] == nome_g, "Escola"].unique())
+    sel_esc_g = st.multiselect(f"Escolas ({len(escolas_g)})", escolas_g, default=escolas_g,
+                               key=f"g_esc_{tipo_g}_{nome_g}")
+    h1, h2 = st.columns([2, 1])
+    sits_g = h1.multiselect("Situações no PDF", ORDEM_SIT + [OPC_EVADIDO], default=ORDEM_SIT + [OPC_EVADIDO],
+                            key="g_sits",
+                            help=f"Situação = componentes listados por escola. Tire '{OPC_EVADIDO}' para deixar fora "
+                                 "(do resumo e das listas) os estudantes que a escola informou na busca ativa "
+                                 "como evadidos ou que deixaram de frequentar.")
+    detalhar_g = h2.checkbox("Incluir a lista de estudantes de cada escola", value=True, key="g_det")
+    if not sel_esc_g:
+        st.info("Escolha ao menos uma escola.")
+        st.stop()
+
+    with st.spinner("Montando os dados das escolas..."):
+        est_g, comp_g = montar_tabelas(df_comp[df_comp["Escola"].isin(sel_esc_g)])
+    n_evad_g = 0
+    if OPC_EVADIDO not in sits_g and len(est_g):
+        evad_g = est_g["Busca ativa"].map(eh_evadido)
+        n_evad_g = int(evad_g.sum())
+        est_g = est_g[~evad_g]
+        comp_g = comp_g[comp_g["Matrícula"].isin(set(est_g["Matrícula"]))]
+    resumo_g = resumo_escolas_grupo(est_g)
+    tot_g = resumo_g.iloc[-1] if len(resumo_g) else None
+
+    if tot_g is not None:
+        mg = st.columns(5)
+        mg[0].metric("Estudantes", f"{int(tot_g['Estudantes']):,}".replace(",", "."))
+        mg[1].metric("Aprovados", f"{int(tot_g['Aprovados']):,}".replace(",", "."))
+        mg[2].metric("Não aprovados", f"{int(tot_g['Não aprovados']):,}".replace(",", "."))
+        mg[3].metric("Não avaliados", f"{int(tot_g['Não avaliados']):,}".replace(",", "."))
+        mg[4].metric("Pendentes", f"{int(tot_g['Pendentes']):,}".replace(",", "."))
+    if n_evad_g:
+        st.caption(f"{n_evad_g} estudante(s) evadido(s) / que deixaram de frequentar ficaram fora das contagens e do PDF.")
+    st.dataframe(resumo_g, hide_index=True, use_container_width=True)
+
+    filtros_g = []
+    if not set(ORDEM_SIT) <= set(sits_g):
+        filtros_g.append("componentes " + ", ".join(s.lower() for s in sits_g if s in ORDEM_SIT))
+    if OPC_EVADIDO not in sits_g:
+        filtros_g.append("sem evadidos/deixou de frequentar")
+    if len(sel_esc_g) < len(escolas_g):
+        filtros_g.append(f"{len(sel_esc_g)} de {len(escolas_g)} escolas")
+    ult_g = fmt_data_br(df_imports.sort_values("Data_Importacao").iloc[-1]["Data_Referencia"]) if len(df_imports) else ""
+    comp_pdf_g = comp_g[comp_g["Situação"].isin([s_ for s_ in sits_g if s_ in ORDEM_SIT])].copy()
+    _ba_g = est_g.drop_duplicates(["Escola", "Matrícula"]).set_index(["Escola", "Matrícula"])["Busca ativa"]
+    comp_pdf_g["Busca ativa"] = [_ba_g.get((e_, m_), "") for e_, m_ in zip(comp_pdf_g["Escola"], comp_pdf_g["Matrícula"])]
+    comp_pdf_g["Busca ativa"] = comp_pdf_g["Busca ativa"].fillna("")
+    ordem_esc = [e for e in resumo_g["Escola"].tolist()[:-1]]
+    tutor_por_esc = est_g.groupby("Escola")["Professor tutor"].agg(lambda x: x.mode().iat[0] if len(x.mode()) else "")
+    chave_g = (tipo_g, nome_g, tuple(sel_esc_g), tuple(sits_g), detalhar_g, len(df_comp), ult_g)
+    slug_g = key_escola(nome_g)[:30].replace(" ", "_") or "grupo"
+
+    if st.button("🛠️ Gerar PDFs", type="primary", key="g_gerar"):
+        with st.spinner("Gerando os PDFs..."):
+            try:
+                blocos = [(e, tutor_por_esc.get(e, ""), comp_pdf_g[comp_pdf_g["Escola"] == e]) for e in ordem_esc] \
+                    if detalhar_g else []
+                pdf_comp = pdf_grupo(tipo_g, nome_g, resumo_g, blocos, base_em=ult_g, filtro_txt="; ".join(filtros_g))
+                import io
+                import zipfile
+                zbuf = io.BytesIO()
+                with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
+                    for e in ordem_esc:
+                        ce = comp_pdf_g[comp_pdf_g["Escola"] == e]
+                        if len(ce):
+                            z.writestr(f"RAPP_{key_escola(e)[:40].replace(' ', '_')}.pdf",
+                                       pdf_escola(e, ce, tutor=tutor_por_esc.get(e, ""), base_em=ult_g,
+                                                  filtro_txt="; ".join(f for f in filtros_g if "escolas" not in f)))
+                st.session_state["_g_pdfs"] = (chave_g, pdf_comp, zbuf.getvalue())
+            except Exception as ex:
+                st.error(f"Não foi possível gerar os PDFs: {ex}")
+    pdfs_g = st.session_state.get("_g_pdfs")
+    if pdfs_g and pdfs_g[0] == chave_g:
+        d1, d2 = st.columns(2)
+        d1.download_button("⬇️ PDF compilado (resumo + escolas)", pdfs_g[1], mime="application/pdf",
+                           file_name=f"RAPP_{slug_g}_{agora():%d.%m}.pdf", key="g_dl_pdf")
+        d2.download_button(f"⬇️ Um PDF por escola (.zip, {len(ordem_esc)} escolas)", pdfs_g[2],
+                           mime="application/zip", file_name=f"RAPP_{slug_g}_escolas_{agora():%d.%m}.zip", key="g_dl_zip")
+    elif pdfs_g:
+        st.caption("Os filtros mudaram: clique em 🛠️ Gerar PDFs de novo.")
 
 # ==========================================
 # ABA 7: RELATÓRIO EXECUTIVO / WHATSAPP
